@@ -119,12 +119,12 @@ public struct GeoLocation: Codable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case continent
-        case continentCode
+        case continentCode = "continent_code"
         case country
-        case countryCode
+        case countryCode = "country_code"
         case capital
         case region
-        case regionCode
+        case regionCode = "region_code"
         case city
         case postalCode = "postal_Code"
         case dialCode = "dial_code"
@@ -132,6 +132,35 @@ public struct GeoLocation: Codable, Sendable {
         case latitude
         case longitude
         case accuracyRadius = "accuracy_radius"
+    }
+
+    private enum APIKeys: String, CodingKey {
+        case continentCode, countryCode, regionCode
+    }
+
+    public init(from decoder: Decoder) throws {
+        let published = try decoder.container(keyedBy: CodingKeys.self)
+        let wire = try decoder.container(keyedBy: APIKeys.self)
+        continent = try published.decodeIfPresent(String.self, forKey: .continent)
+        continentCode = try wire.contains(.continentCode)
+            ? wire.decodeIfPresent(String.self, forKey: .continentCode)
+            : published.decodeIfPresent(String.self, forKey: .continentCode)
+        country = try published.decodeIfPresent(String.self, forKey: .country)
+        countryCode = try wire.contains(.countryCode)
+            ? wire.decodeIfPresent(String.self, forKey: .countryCode)
+            : published.decodeIfPresent(String.self, forKey: .countryCode)
+        capital = try published.decodeIfPresent(String.self, forKey: .capital)
+        region = try published.decodeIfPresent(String.self, forKey: .region)
+        regionCode = try wire.contains(.regionCode)
+            ? wire.decodeIfPresent(String.self, forKey: .regionCode)
+            : published.decodeIfPresent(String.self, forKey: .regionCode)
+        city = try published.decodeIfPresent(String.self, forKey: .city)
+        postalCode = try published.decodeIfPresent(String.self, forKey: .postalCode)
+        dialCode = try published.decodeIfPresent(String.self, forKey: .dialCode)
+        isInEu = try published.decodeIfPresent(Bool.self, forKey: .isInEu)
+        latitude = try published.decodeIfPresent(Double.self, forKey: .latitude)
+        longitude = try published.decodeIfPresent(Double.self, forKey: .longitude)
+        accuracyRadius = try published.decodeIfPresent(Double.self, forKey: .accuracyRadius)
     }
 }
 
@@ -426,16 +455,18 @@ public struct IpGeoResponse: Codable, Sendable {
     /// Present only when `success` is `false`.
     public let message: String?
 
+    /// Machine-readable error code returned by the API, when present.
+    public let error: String?
+
     public init(success: Bool, data: GeoData? = nil, message: String? = nil) {
+        self.init(success: success, data: data, message: message, error: nil)
+    }
+
+    public init(success: Bool, data: GeoData? = nil, message: String? = nil, error: String?) {
         self.success = success
         self.data = data
         self.message = message
-    }
-
-    enum CodingKeys: String, CodingKey {
-        case success
-        case data
-        case message
+        self.error = error
     }
 }
 
@@ -489,15 +520,20 @@ private struct BulkRow: Decodable {
         case success
         case data
         case message
+        case error
+        case ip
     }
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         let success = try container.decode(Bool.self, forKey: .success)
         let message = try container.decodeIfPresent(String.self, forKey: .message)
-        let data = try container.decodeIfPresent(GeoData.self, forKey: .data)
-            ?? GeoData(from: decoder)
-        response = IpGeoResponse(success: success, data: data, message: message)
+        let error = try container.decodeIfPresent(String.self, forKey: .error)
+        var data = try container.decodeIfPresent(GeoData.self, forKey: .data)
+        if data == nil, let _ = try container.decodeIfPresent(String.self, forKey: .ip) {
+            data = try GeoData(from: decoder)
+        }
+        response = IpGeoResponse(success: success, data: data, message: message, error: error)
     }
 }
 
@@ -560,7 +596,7 @@ public final class IPWhoClient: Sendable {
     /// Look up geolocation data for a specific IP address.
     /// - Parameters:
     ///   - ip: IPv4 or IPv6 address.
-    ///   - format: Response format (default: `.json`). Non-JSON formats will return raw text.
+    ///   - format: Response format (default: `.json`). CSV and XML payloads return raw text.
     ///   - fields: Optional comma-separated field filter (e.g. `"geoLocation,timezone"`).
     /// - Returns: `IpGeoResponse` with nested data.
     public func lookup(
@@ -586,8 +622,7 @@ public final class IPWhoClient: Sendable {
 
     /// Perform a bulk IP lookup.
     /// - Parameter ips: Array of IPv4/IPv6 addresses.
-    /// - Returns: `BulkResponse` with one `IpGeoResponse` per address. Check each
-    ///   row's `success`. A failed row has a `message`, and its `data` holds only the `ip`.
+    /// - Returns: Rows in server order. Inspect each row's success, message and error code.
     public func bulk(ips: [String]) async throws -> BulkResponse {
         guard !ips.isEmpty else {
             throw IPWhoError.apiError(message: "IP list must not be empty")
@@ -608,18 +643,24 @@ public final class IPWhoClient: Sendable {
         let (data, response) = try await send(makeRequest(url))
         try validateHTTPResponse(response, data: data)
 
-        // Non-JSON formats: unwrap raw text
         if format != .json {
-            let text = String(data: data, encoding: .utf8) ?? ""
-            return IpGeoResponse(success: true, data: GeoData(ip: text), message: nil)
+            guard let text = String(data: data, encoding: .utf8) else {
+                throw IPWhoError.invalidResponse
+            }
+            // A JSON envelope can come back even when CSV or XML was requested.
+            let envelope = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+            if envelope?["success"] == nil {
+                return IpGeoResponse(success: true, data: GeoData(ip: text), message: nil)
+            }
         }
 
         do {
             let wrapper = try decoder.decode(IpGeoResponse.self, from: data)
             if !wrapper.success {
-                throw IPWhoError.apiError(message: wrapper.message ?? "API returned success=false")
+                let detail = redactCredential(in: wrapper.message ?? wrapper.error)
+                throw IPWhoError.apiError(message: detail ?? "API returned success=false")
             }
-            return wrapper
+            return redactErrors(in: wrapper)
         } catch let error as IPWhoError {
             throw error
         } catch {
@@ -635,9 +676,12 @@ public final class IPWhoClient: Sendable {
         do {
             let wrapper = try decoder.decode(BulkResponse.self, from: data)
             if !wrapper.success {
-                throw IPWhoError.apiError(message: "Bulk API returned success=false")
+                let body = try? decoder.decode(APIErrorBody.self, from: data)
+                let detail = redactCredential(in: body?.message ?? body?.error)
+                throw IPWhoError.apiError(message: detail ?? "Bulk API returned success=false")
             }
-            return wrapper
+            guard let rows = wrapper.data?.responseArray else { return wrapper }
+            return BulkResponse(success: true, data: BulkData(responseArray: rows.map(redactErrors)))
         } catch let error as IPWhoError {
             throw error
         } catch {
@@ -645,11 +689,23 @@ public final class IPWhoClient: Sendable {
         }
     }
 
+    private func redactCredential(in detail: String?) -> String? {
+        guard !apiKey.isEmpty else { return detail }
+        return detail?.replacingOccurrences(of: apiKey, with: "[REDACTED]")
+    }
+
+    private func redactErrors(in row: IpGeoResponse) -> IpGeoResponse {
+        return IpGeoResponse(
+            success: row.success, data: row.data,
+            message: redactCredential(in: row.message), error: redactCredential(in: row.error)
+        )
+    }
+
     private func makeRequest(_ url: URL) -> URLRequest {
         var request = URLRequest(url: url)
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
-        request.setValue("ipwho-swift-sdk/1.0.0", forHTTPHeaderField: "User-Agent")
+        request.setValue("ipwho-swift-sdk/2.0.0", forHTTPHeaderField: "User-Agent")
         return request
     }
 
@@ -688,7 +744,12 @@ public final class IPWhoClient: Sendable {
                                              resolvingAgainstBaseURL: false) else {
             throw IPWhoError.invalidResponse
         }
-        // The API key is not a query item: makeRequest sends it in a header.
+        // Keep gateway routing parameters and their original percent encoding.
+        let reservedNames: Set<String> = ["apikey", "format", "get"]
+        let gatewayItems = (components.percentEncodedQueryItems ?? []).filter { item in
+            let name = item.name.removingPercentEncoding ?? item.name
+            return !reservedNames.contains(name.lowercased())
+        }
         var queryItems: [URLQueryItem] = []
         if format != .json {
             queryItems.append(URLQueryItem(name: "format", value: format.rawValue))
@@ -696,7 +757,10 @@ public final class IPWhoClient: Sendable {
         if let fields = fields, !fields.isEmpty {
             queryItems.append(URLQueryItem(name: "get", value: fields))
         }
-        components.queryItems = queryItems.isEmpty ? nil : queryItems
+        components.queryItems = queryItems
+        let encodedItems = gatewayItems + (components.percentEncodedQueryItems ?? [])
+        components.percentEncodedQueryItems = encodedItems.isEmpty ? nil : encodedItems
+        components.fragment = nil
         guard let url = components.url else {
             throw IPWhoError.invalidResponse
         }
@@ -707,12 +771,10 @@ public final class IPWhoClient: Sendable {
         guard let httpResponse = urlResponse as? HTTPURLResponse else {
             throw IPWhoError.invalidResponse
         }
+        guard httpResponse.statusCode != 200 else { return }
         let body = try? decoder.decode(APIErrorBody.self, from: data)
-        // Auth errors carry a code in `error` and no `message`.
-        let detail = body?.message ?? body?.error
+        let detail = redactCredential(in: body?.message ?? body?.error)
         switch httpResponse.statusCode {
-        case 200:
-            return
         case 404:
             throw IPWhoError.notFound(message: detail ?? "IP not found")
         case 429:
